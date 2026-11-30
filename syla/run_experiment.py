@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import random
+import sys
+import time
 import webbrowser
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TextIO
 
 import numpy as np
 import torch
@@ -24,11 +26,30 @@ from .tracker import (
     get_device_info,
     get_git_commit,
     save_config,
+    save_metrics,
 )
 from .viz.gate_diagnostics import plot_gate_diagnostics
 from .viz.plasticity_view import plot_plasticity_report
 from .viz.replay_player import generate_replay_html
 from .viz.telemetry import TelemetryRecorder
+
+
+class _TeeStream:
+    """Mirror stdout prints to both terminal/Colab and <run_dir>/run.log."""
+
+    def __init__(self, primary: TextIO, log_file: TextIO) -> None:
+        self.primary = primary
+        self.log_file = log_file
+
+    def write(self, data: str) -> int:
+        self.primary.write(data)
+        self.log_file.write(data)
+        self.log_file.flush()
+        return len(data)
+
+    def flush(self) -> None:
+        self.primary.flush()
+        self.log_file.flush()
 
 
 def set_seed(seed: int) -> None:
@@ -182,7 +203,6 @@ def run_phase3(
     P_t = (torch.rand((B, cfg.channels, cfg.grid_size, cfg.grid_size), generator=gen) < cfg.sparsity_ratio).float().to(device)
     U_t = torch.empty((B, cfg.channels, cfg.grid_size, cfg.grid_size)).uniform_(-1.0, 1.0, generator=gen).to(device)
 
-    # Calibrate theta_thresh from initial active A_t 70th percentile
     with torch.no_grad():
         S_probe, S_probe_prev, A_probe = S_t.clone(), S_prev.clone(), A_t.clone()
         for _ in range(5):
@@ -222,14 +242,15 @@ def run_phase3(
 
     audit_core = monitor.audit_gradients(core, epoch=0, step=0, print_table=cfg.debug)
     audit_plast = monitor.audit_gradients(plast, epoch=0, step=0, print_table=cfg.debug)
+    dead_count = len(audit_core["dead_params"]) + len(audit_plast["dead_params"])
     active_slots = float((last_g > 0.5).float().sum(dim=-1).mean().item())
     passed = not audit_core["has_issues"] and not audit_plast["has_issues"] and active_slots >= 1.0
     print(
         f"Phase 3 Plasticity={'PASS' if passed else 'WARN'} | "
         f"Avg active slots={active_slots:.2f}/{cfg.num_slots} | "
-        f"Dead grads={len(audit_core['dead_params']) + len(audit_plast['dead_params'])}"
+        f"Dead grads={dead_count}"
     )
-    return {"passed": passed, "active_slots": active_slots}
+    return {"passed": passed, "active_slots": active_slots, "dead_grads": dead_count}
 
 
 def run_phase4(
@@ -262,6 +283,7 @@ def run_phase4(
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     epoch_history: List[Dict[str, Any]] = []
     last_grad_records: List[Dict[str, Any]] = []
+    step1_dead_grads = 0
     final_loss = 0.0
     val_acc = 0.0
 
@@ -306,6 +328,7 @@ def run_phase4(
             if epoch == 1 and step_idx == 0:
                 audit = monitor.audit_gradients(model, epoch=epoch, step=step_idx, print_table=cfg.debug)
                 last_grad_records = audit["records"]
+                step1_dead_grads = len(audit["dead_params"])
                 if audit["nan_params"]:
                     raise RuntimeError(f"NaN/Inf gradients on step 1: {audit['nan_params']}")
 
@@ -323,7 +346,6 @@ def run_phase4(
                 with torch.no_grad():
                     prune_pcts.append(100.0 * float((metrics["W_eff"] == 0.0).float().mean().item()))
 
-        # Validation evaluation
         model.eval()
         correct = 0
         with torch.no_grad():
@@ -336,7 +358,17 @@ def run_phase4(
         final_loss = running_loss / max(1, n_batches)
         mean_prune = float(np.mean(prune_pcts)) if prune_pcts else 0.0
 
-        epoch_history.append({"epoch": epoch, "loss": final_loss, "val_acc": val_acc, "prune_pct": mean_prune})
+        epoch_history.append(
+            {
+                "epoch": epoch,
+                "loss": round(final_loss, 6),
+                "val_acc": round(val_acc, 4),
+                "prune_pct": round(mean_prune, 2),
+                "tau_loc": round(tau_loc, 4),
+                "beta_gate": round(beta_gate, 2),
+                "lambda_prune": round(lambda_prune, 6),
+            }
+        )
         print(
             f"Epoch {epoch:02d}/{cfg.epochs:02d} | loss={final_loss:.4f} | "
             f"val_acc={val_acc*100:.1f}% | pruned={mean_prune:.1f}% | "
@@ -345,7 +377,6 @@ def run_phase4(
         if wandb_run is not None:
             wandb_run.log({"epoch": epoch, "loss": final_loss, "val_acc": val_acc, "prune_pct": mean_prune})
 
-    # Final validation pass with full TelemetryRecorder (decoupled from autograd)
     model.eval()
     rec = TelemetryRecorder(
         total_steps=cfg.seq_len,
@@ -395,6 +426,8 @@ def run_phase4(
     return {
         "final_loss": final_loss,
         "val_acc": val_acc,
+        "dead_grads": step1_dead_grads,
+        "epoch_history": epoch_history,
         "replay_html": replay_path,
         "plasticity_png": plast_png,
     }
@@ -440,7 +473,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     save_config(run_dir, cfg, dev_info, git_commit)
 
     monitor = DebugMonitor(run_dir=run_dir, level=cfg.debug_level, sparsity_limit=cfg.sparsity_ratio)
-    print(f"SYLA Run Dir: {run_dir} | profile={cfg.profile} | device={device} | debug={cfg.debug_level}")
 
     summary_row: Dict[str, Any] = {
         "timestamp": run_dir.name.split("_")[0],
@@ -448,45 +480,99 @@ def main(argv: Optional[List[str]] = None) -> int:
         "git_commit": git_commit,
         "profile": cfg.profile,
         "device": str(device),
+        "channels": cfg.channels,
+        "epochs": cfg.epochs,
         "seed": cfg.seed,
         "status": "FAILED",
         "run_dir": str(run_dir),
     }
+    detailed_metrics: Dict[str, Any] = {"summary": summary_row}
 
     last_replay: Optional[Path] = None
+    orig_stdout = sys.stdout
+    log_handle = open(run_dir / "run.log", "w", encoding="utf-8")
+    sys.stdout = _TeeStream(orig_stdout, log_handle)  # type: ignore[assignment]
+    t_start = time.perf_counter()
+
     try:
+        print(f"SYLA Run Dir: {run_dir} | profile={cfg.profile} | device={device} | debug={cfg.debug_level}")
         core = None
         if args.phase in ("1", "all"):
             r1 = run_phase1(cfg, device, run_dir, monitor)
             core = r1["core"]
-            summary_row["gate1_pass"] = r1["gate1"]["passed"]
+            g1 = r1["gate1"]
+            summary_row["gate1_pass"] = g1["passed"]
+            summary_row["gate1_max_abs_off"] = f"{g1['final_max_abs']:.3e}"
+            detailed_metrics["gate1"] = {
+                "passed": g1["passed"],
+                "on_energy_min": g1["on_energy_min"],
+                "on_energy_max": g1["on_energy_max"],
+                "final_max_abs": g1["final_max_abs"],
+            }
             last_replay = r1["replay_gate1"]
 
         if args.phase in ("2", "all"):
             r2 = run_phase2(cfg, device, run_dir, monitor, core=core)
-            summary_row["gate1_pass"] = r2["gate1"]["passed"]
-            summary_row["gate2_pass"] = r2["gate2"]["passed"]
-            summary_row["gate3_effrank"] = round(r2["gate3"]["eff_rank"], 3)
-            summary_row["gate3_val_acc"] = round(r2["gate3"]["val_acc"], 4)
+            g1, g2, g3 = r2["gate1"], r2["gate2"], r2["gate3"]
+            summary_row["gate1_pass"] = g1["passed"]
+            summary_row["gate1_max_abs_off"] = f"{g1['final_max_abs']:.3e}"
+            summary_row["gate2_pass"] = g2["passed"]
+            summary_row["gate2_d_end"] = f"{g2['d_final']:.3e}"
+            summary_row["gate3_effrank"] = round(g3["eff_rank"], 3)
+            summary_row["gate3_val_acc"] = round(g3["val_acc"], 4)
+            detailed_metrics["gate1"] = {
+                "passed": g1["passed"],
+                "on_energy_min": g1["on_energy_min"],
+                "on_energy_max": g1["on_energy_max"],
+                "final_max_abs": g1["final_max_abs"],
+            }
+            detailed_metrics["gate2"] = {
+                "passed": g2["passed"],
+                "d_peak_stim": g2["d_peak_stim"],
+                "d_t16": g2["d_t16"],
+                "d_final": g2["d_final"],
+            }
+            detailed_metrics["gate3"] = {
+                "passed": g3["passed"],
+                "eff_rank": g3["eff_rank"],
+                "train_acc": g3["train_acc"],
+                "val_acc": g3["val_acc"],
+            }
 
         if args.phase in ("3", "all"):
-            run_phase3(cfg, device, monitor)
+            r3 = run_phase3(cfg, device, monitor)
+            summary_row["phase3_pass"] = r3["passed"]
+            summary_row["phase3_active_slots"] = round(r3["active_slots"], 2)
+            summary_row["dead_grads"] = r3["dead_grads"]
+            detailed_metrics["phase3"] = r3
 
         if args.phase in ("4", "all"):
             r4 = run_phase4(cfg, device, run_dir, monitor)
             summary_row["final_loss"] = round(r4["final_loss"], 5)
             summary_row["val_acc"] = round(r4["val_acc"], 4)
+            summary_row["dead_grads"] = int(summary_row.get("dead_grads", 0)) + int(r4["dead_grads"])
+            detailed_metrics["phase4"] = {
+                "final_loss": r4["final_loss"],
+                "val_acc": r4["val_acc"],
+                "dead_grads": r4["dead_grads"],
+                "epoch_history": r4["epoch_history"],
+            }
             last_replay = r4["replay_html"]
 
         summary_row["status"] = "OK"
     finally:
+        summary_row["duration_sec"] = round(time.perf_counter() - t_start, 2)
         if device.type == "cuda" and torch.cuda.is_available():
             summary_row["vram_peak_mb"] = round(torch.cuda.max_memory_allocated(device) / (1024 * 1024), 2)
         else:
             summary_row["vram_peak_mb"] = 0.0
+        save_metrics(run_dir, detailed_metrics)
         monitor.close()
         idx_path = append_index_csv(cfg.out_dir, summary_row)
+        print(f"Metrics saved: {run_dir / 'metrics.json'}")
         print(f"Experiment index updated: {idx_path} (status={summary_row['status']})")
+        sys.stdout = orig_stdout
+        log_handle.close()
 
     if args.open_replay and last_replay is not None:
         webbrowser.open(last_replay.resolve().as_uri())

@@ -1,13 +1,14 @@
-"""Persistent experiment tracking: run directories, config snapshots, and index.csv."""
+"""Persistent experiment tracking: run directories, config/metrics snapshots, and index.csv."""
 
 from __future__ import annotations
 
+import argparse
 import csv
 import datetime as dt
 import json
 import subprocess
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import torch
 
@@ -19,14 +20,22 @@ INDEX_COLUMNS = [
     "git_commit",
     "profile",
     "device",
+    "channels",
+    "epochs",
     "seed",
     "gate1_pass",
+    "gate1_max_abs_off",
     "gate2_pass",
+    "gate2_d_end",
     "gate3_effrank",
     "gate3_val_acc",
+    "phase3_pass",
+    "phase3_active_slots",
+    "dead_grads",
     "final_loss",
     "val_acc",
     "vram_peak_mb",
+    "duration_sec",
     "status",
     "run_dir",
 ]
@@ -90,16 +99,102 @@ def save_config(run_dir: Path, cfg: ExperimentConfig, device_info: Dict[str, Any
     return path
 
 
+def save_metrics(run_dir: Path, metrics_payload: Dict[str, Any]) -> Path:
+    """Persist structured per-gate and per-epoch metrics inside the run folder."""
+    path = run_dir / "metrics.json"
+    path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+    return path
+
+
 def append_index_csv(root_out_dir: str | Path, row: Dict[str, Any]) -> Path:
-    """Append a single summary row to <root_out_dir>/index.csv."""
+    """Append a summary row to <root_out_dir>/index.csv, upgrading schema if columns changed."""
     root = Path(root_out_dir)
     root.mkdir(parents=True, exist_ok=True)
     csv_path = root / "index.csv"
-    write_header = not csv_path.exists()
+
+    existing_rows: List[Dict[str, Any]] = []
+    rewrite_needed = not csv_path.exists()
+    if csv_path.exists():
+        with open(csv_path, "r", newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            existing_fields = list(reader.fieldnames or [])
+            if existing_fields != INDEX_COLUMNS:
+                rewrite_needed = True
+                existing_rows = list(reader)
+
     normalized = {col: row.get(col, "") for col in INDEX_COLUMNS}
-    with open(csv_path, "a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=INDEX_COLUMNS)
-        if write_header:
+    if rewrite_needed:
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=INDEX_COLUMNS)
             writer.writeheader()
-        writer.writerow(normalized)
+            for old in existing_rows:
+                writer.writerow({col: old.get(col, "") for col in INDEX_COLUMNS})
+            writer.writerow(normalized)
+    else:
+        with open(csv_path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=INDEX_COLUMNS)
+            writer.writerow(normalized)
     return csv_path
+
+
+def rebuild_index_csv(root_out_dir: str | Path) -> Path:
+    """Scan all run subfolders containing config.json/metrics.json and rebuild index.csv."""
+    root = Path(root_out_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    csv_path = root / "index.csv"
+
+    rows: List[Dict[str, Any]] = []
+    for run_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+        cfg_file = run_dir / "config.json"
+        met_file = run_dir / "metrics.json"
+        if not cfg_file.exists() and not met_file.exists():
+            continue
+        cfg_data = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.exists() else {}
+        met_data = json.loads(met_file.read_text(encoding="utf-8")) if met_file.exists() else {}
+        summary = met_data.get("summary", {})
+        c_dict = cfg_data.get("config", {})
+        row = {
+            "timestamp": summary.get("timestamp", run_dir.name.split("_")[0]),
+            "exp_name": summary.get("exp_name", c_dict.get("exp_name", run_dir.name)),
+            "git_commit": summary.get("git_commit", cfg_data.get("git_commit", "")),
+            "profile": summary.get("profile", c_dict.get("profile", "")),
+            "device": summary.get("device", cfg_data.get("device_info", {}).get("device", "")),
+            "channels": summary.get("channels", c_dict.get("channels", "")),
+            "epochs": summary.get("epochs", c_dict.get("epochs", "")),
+            "seed": summary.get("seed", c_dict.get("seed", "")),
+            "gate1_pass": summary.get("gate1_pass", ""),
+            "gate1_max_abs_off": summary.get("gate1_max_abs_off", ""),
+            "gate2_pass": summary.get("gate2_pass", ""),
+            "gate2_d_end": summary.get("gate2_d_end", ""),
+            "gate3_effrank": summary.get("gate3_effrank", ""),
+            "gate3_val_acc": summary.get("gate3_val_acc", ""),
+            "phase3_pass": summary.get("phase3_pass", ""),
+            "phase3_active_slots": summary.get("phase3_active_slots", ""),
+            "dead_grads": summary.get("dead_grads", ""),
+            "final_loss": summary.get("final_loss", ""),
+            "val_acc": summary.get("val_acc", ""),
+            "vram_peak_mb": summary.get("vram_peak_mb", ""),
+            "duration_sec": summary.get("duration_sec", ""),
+            "status": summary.get("status", "UNKNOWN"),
+            "run_dir": str(run_dir),
+        }
+        rows.append(row)
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=INDEX_COLUMNS)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({col: r.get(col, "") for col in INDEX_COLUMNS})
+    return csv_path
+
+
+def _cli() -> None:
+    parser = argparse.ArgumentParser(description="SYLA experiment tracker utilities.")
+    parser.add_argument("--rebuild", type=str, required=True, help="Rebuild index.csv from run folders in dir")
+    args = parser.parse_args()
+    out = rebuild_index_csv(args.rebuild)
+    print(f"Rebuilt {out}")
+
+
+if __name__ == "__main__":
+    _cli()
