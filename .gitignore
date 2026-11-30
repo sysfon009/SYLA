@@ -1,0 +1,17 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Experiment outputs & local runs (saved persistently in runs/ or Google Drive)
+runs/
+*.npz
+*.pt
+*.pth
+
+# Notebooks & OS
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
