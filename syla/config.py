@@ -58,8 +58,8 @@ class ExperimentConfig:
     beta_gate_end: float = 40.0
     theta_thresh_min: float = 0.5
     theta_thresh_max: float = 1.5
-    hebbian_eta: float = 0.05
-    hebbian_gamma: float = 0.85
+    hebbian_eta: float = 0.50
+    hebbian_gamma: float = 0.96
     lambda_prune_start: float = 1e-3
     lambda_prune_end: float = 1e-2
 
@@ -77,7 +77,7 @@ class ExperimentConfig:
     train_samples: int = 128
     val_samples: int = 32
     lr: float = 3e-3
-    weight_decay: float = 1e-4
+    weight_decay: float = 1e-3
     grad_clip: float = 1.0
     checkpoint_every: int = 10
     tbptt_window: int = 25
@@ -128,9 +128,9 @@ class ExperimentConfig:
                 delay_steps=25,
                 batch_size=32,
                 grad_accum=1,
-                epochs=15,
-                train_samples=256,
-                val_samples=64,
+                epochs=20,
+                train_samples=1024,
+                val_samples=256,
                 gate3_samples=1024,
                 gate3_epochs=150,
                 checkpoint_every=10,

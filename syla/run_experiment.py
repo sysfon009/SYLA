@@ -269,6 +269,7 @@ def run_phase4(
         input_dim=cfg.input_dim,
         num_classes=cfg.num_classes,
         seed=cfg.seed + 501,
+        proto_seed=cfg.seed,
     )
     x_va, y_va = make_delayed_match_dataset(
         cfg.val_samples,
@@ -278,8 +279,10 @@ def run_phase4(
         input_dim=cfg.input_dim,
         num_classes=cfg.num_classes,
         seed=cfg.seed + 502,
+        proto_seed=cfg.seed,
     )
 
+    model.calibrate_from_batch(x_tr[: min(16, cfg.train_samples)].to(device))
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     epoch_history: List[Dict[str, Any]] = []
     last_grad_records: List[Dict[str, Any]] = []
@@ -342,9 +345,8 @@ def run_phase4(
 
             running_loss += float(ce_loss.item())
             n_batches += 1
-            if metrics.get("W_eff") is not None:
-                with torch.no_grad():
-                    prune_pcts.append(100.0 * float((metrics["W_eff"] == 0.0).float().mean().item()))
+            if metrics.get("prune_pct") is not None:
+                prune_pcts.append(float(metrics["prune_pct"].item()))
 
         model.eval()
         correct = 0

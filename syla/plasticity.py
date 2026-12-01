@@ -81,10 +81,19 @@ class OrganicPlasticity(nn.Module):
 
     @torch.no_grad()
     def calibrate_thresholds(self, A_sample: torch.Tensor, quantile: float = 0.70) -> None:
-        """Optional calibration so initial g_k sits near the active sigmoid zone."""
-        q_val = float(torch.quantile(A_sample.flatten(), quantile).item())
-        spread = torch.linspace(-0.15, 0.15, self.num_slots, device=self.theta_thresh.device)
-        self.theta_thresh.copy_((q_val + spread).clamp(min=0.05))
+        """Calibrate theta_thresh from observed weighted_A distribution across slots."""
+        B = A_sample.shape[0]
+        M_k = self.spatial_masks
+        attn_logits = (A_sample.unsqueeze(1) * M_k.unsqueeze(0)).reshape(B, self.num_slots, self.d_flat)
+        pi_k = F.softmax(attn_logits, dim=-1)
+        weighted_A = (pi_k * A_sample.reshape(B, 1, self.d_flat)).sum(dim=-1)  # [B, K]
+
+        q_low = float(torch.quantile(weighted_A.flatten(), max(0.15, quantile - 0.35)).item())
+        q_high = float(torch.quantile(weighted_A.flatten(), min(0.95, quantile + 0.15)).item())
+        if q_high <= q_low + 1e-4:
+            q_high = q_low + 0.1
+        spread = torch.linspace(q_low, q_high, self.num_slots, device=self.theta_thresh.device)
+        self.theta_thresh.copy_(spread.clamp(min=0.05))
 
     def step(
         self,
@@ -106,8 +115,9 @@ class OrganicPlasticity(nn.Module):
         S_flat = S_t.reshape(B, 1, self.d_flat)
         A_flat = A_t.reshape(B, 1, self.d_flat)
 
-        # Scale compensation sqrt(D_flat) keeps z_k O(1) instead of shrinking by 1/D_flat
-        z_k = math.sqrt(self.d_flat) * (pi_k * S_flat)  # [B, K, D_flat]
+        # Peak-normalized attention keeps z_k bounded in [0, S_flat] for any C and tau_loc
+        pi_scale = pi_k / (pi_k.max(dim=-1, keepdim=True).values + 1e-8)
+        z_k = pi_scale * S_flat  # [B, K, D_flat]
 
         # Differentiable threshold gate g_k in [0, 1]
         weighted_A = (pi_k * A_flat).sum(dim=-1)  # [B, K]
