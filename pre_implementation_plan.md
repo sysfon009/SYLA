@@ -11,16 +11,16 @@ Kode dipisah ke modul Python independen (bukan di sel notebook Colab) agar mudah
 * `syla/__init__.py`
 * `syla/config.py`: Pusat konfigurasi (`dataclass` & preset profil: `cpu_smoke`, `colab_t4`, `local_gpu_light`), dimensi grid (`16×16`), jumlah kanal (`C`), batas stabilitas CFL, konstanta redaman aktif (`γ_on`) dan *Kill-Switch* (`γ_off`), konstanta injeksi daya (`α`), jumlah slot sub-sel (`K`), dimensi sub-sel (`D_sub`), jadwal *annealing* (`τ_loc`, `β_gate`), seed deterministik, serta opsi `--debug` dan tracking.
 * `syla/liquid_core.py`: Implementasi persamaan gelombang diskrit orde-2 dengan redaman adaptif *Kill-Switch*, gerbang injeksi *Power* berbasis sinyal bipolar, dan akumulator riwayat aktivitas (`A_t`).
-* `syla/plasticity.py`: *Pre-allocated Sub-Cell Pool* dengan parameterisasi multi-kanal (`C × 256`), rekrutmen spasial berbasis *Soft-Attention* (dengan kompensasi skala), proyeksi fitur melalui bobot efektif `W_eff,k`, serta pembaruan dan pemangkasan (*soft-pruning*) sinaps Hebbian yang *differentiable*.
+* `syla/plasticity.py`: *Pre-allocated Sub-Cell Pool* dengan parameterisasi multi-kanal (`C × 256`), rekrutmen spasial berbasis *Soft-Attention* (dengan normalisasi puncak), proyeksi fitur melalui bobot efektif `W_eff,k`, serta pembaruan dan pemangkasan (*soft-pruning*) sinaps Hebbian yang *differentiable*.
 * `syla/eval_gates.py`: Harness otomatis untuk menjalankan Gerbang 1 (*Phenomenology & Kill-Switch*), Gerbang 2 (*Separation & Fading Memory* dengan normalisasi skala tetap), dan Gerbang 3 (*Mean-Centered SVD Effective Rank & Linear Probe* dengan *train/val split*).
 * `syla/model.py`: *Sparse Sensory Encoder* (kombinasi *Top-K* gating STE + penalti L1), unroll sekuensial *SYLA-Liquid*, dan *Readout Gate*.
 * `syla/debug_utils.py`: Modul khusus debugging: `DebugMonitor`, *invariant assertions* (CFL, NaN/Inf fail-fast, batas `P_t`/`sparsity`), *gradient norm audit*, `autograd` anomaly toggle, *crash dump* `.npz`, serta *ASCII heatmap inspector* untuk terminal.
-* `syla/tracker.py`: Pencatat eksperimen persisten (menulis `config.json`, menangkap `git_commit`, serta menambahkan 1 baris ringkasan hasil tiap run ke `<out_dir>/index.csv`).
-* `syla/run_experiment.py`: CLI entrypoint utama (`--phase`, `--profile`, `--device`, `--out-dir`, `--exp-name`, `--debug`, `--debug-level`, `--seed`, `--wandb`).
+* `syla/tracker.py`: Pencatat eksperimen persisten (menulis `config.json`, `metrics.json`, menangkap `git_commit`, menambah baris ke `<out_dir>/index.csv` dengan auto-upgrade skema, serta CLI `--rebuild`).
+* `syla/run_experiment.py`: CLI entrypoint utama (`--phase`, `--profile`, `--device`, `--out-dir`, `--exp-name`, `--debug`, `--debug-level`, `--seed`, `--wandb`) yang otomatis me-mirror seluruh output ke `run.log`.
 * `syla/viz/`: Paket visualisasi terpisah (`telemetry.py`, `replay_player.py`, `gate_diagnostics.py`, `plasticity_view.py`).
 * `tests/`: *Unit & sanity tests* berbasis `unittest` (bawaan Python, tanpa ketergantungan wajib ke `pytest`).
-* `colab_runner.ipynb`: Notebook *thin runner* (3–4 sel saja: *sync repo* → *mount Google Drive* → jalankan `python -m syla.run_experiment ... --profile colab_t4 --out-dir /content/drive/MyDrive/SYLA_runs`). Tidak berisi logika model.
-* `runs/<timestamp>_<exp_name>/` *(lokal)* atau `/content/drive/MyDrive/SYLA_runs/<timestamp>_<exp_name>/` *(Colab)*: Direktori artefak persisten per eksperimen (`config.json`, `debug.log`, `trace.jsonl`, `telemetry.npz`, `gates_report.png`, `plasticity_report.png`, `replay.html`, `crash_dump_*.npz`), plus `<root_out_dir>/index.csv`.
+* `colab_runner.ipynb`: Notebook *thin runner* (4 sel saja: *mount Google Drive* → *sync repo* → jalankan `unittest` + `python -m syla.run_experiment ... --profile colab_t4 --out-dir /content/drive/MyDrive/SYLA_runs` → preview hasil). Tidak berisi logika model.
+* `runs/<timestamp>_<exp_name>/` *(lokal)* atau `/content/drive/MyDrive/SYLA_runs/<timestamp>_<exp_name>/` *(Colab)*: Direktori artefak persisten per eksperimen (`config.json`, `metrics.json`, `run.log`, `debug.log`, `trace.jsonl`, `telemetry.npz`, `telemetry_meta.json`, `gates_report.png`, `plasticity_report.png`, `replay.html`, `crash_dump_*.npz`), plus `<root_out_dir>/index.csv`.
 
 ---
 
@@ -81,7 +81,7 @@ Fokus fase ini adalah memvalidasi keseimbangan energi antara suplai *Power* dan 
     * $\gamma_{\text{off}} = 0.50$ (mode *Kill-Switch* saat daya mati, menghasilkan $0.50^{15} \approx 3.05 \times 10^{-5} < 10^{-4}$).
     * $\gamma_{\text{eff}} = \gamma_{\text{off}} + (\gamma_{\text{on}} - \gamma_{\text{off}}) \cdot P_t$ (mempertahankan osilasi memori pada zona aktif sementara sel dengan $P_t = 0$ meluruh eksponensial tanpa memutus gradien).
 * **Gerbang Power & Input Bipolar (*Target-Pull*):**
-  * $I_t = P_t \odot (U_t - S_t) \odot \alpha$, dengan parameter terikat $\alpha = \sigma(\theta_\alpha) \in (0, 1)$ (atau konstanta terkalibrasi $\alpha \in (0, 1]$, misal `0.5`) agar tarikan input tidak *overshoot* melewati $U_t$.
+  * $I_t = P_t \odot (U_t - S_t) \odot \alpha$, dengan parameter terikat $\alpha = \sigma(\theta_\alpha) \in (0, 1)$ (diinisialisasi pada `alpha_init = 0.85` agar energi gelombang di Gerbang 1 stabil di `[0.05, 0.75]` tanpa *overshoot* melewati $U_t$).
   * $P_t \in [0, 1]^{B \times C \times 16 \times 16}$ bertindak sebagai saklar kontinu, sedangkan $U_t \in [-1, 1]^{B \times C \times 16 \times 16}$ adalah sinyal target bipolar dari *Sensory Encoder* (mencegah bias DC pada uji SVD).
   * Saat $P_t = 0$, $I_t = 0$ dan $\gamma_{\text{eff}} = \gamma_{\text{off}} = 0.50$, memaksa amplitudo meluruh menuju `0.0`.
 * **Fase Hidup Mandiri (*Pre-Data Warmup*):**
@@ -102,7 +102,7 @@ Skrip ini berfungsi sebagai gerbang lolos otomatis sebelum masuk ke fase plastis
     3. `max(|S_60|) < 10⁻⁴` setelah *Power* dimatikan.
 
 * **Gerbang 2 — Uji Pemisahan Input (*Separation*) & *Fading Memory*:**
-  * **Skenario:** Masukkan dua pola saklar `P^(1)` dan `P^(2)` yang identik kecuali pada 2 titik koordinat (dengan `U_t` non-nol dan identik pada kedua titik tersebut agar perbedaan benar-benar memicu gelombang), lalu matikan input (`P_t = 0`) setelah `t = 15` hingga `t = 45`.
+  * **Skenario:** Masukkan dua pola saklar `P^(1)` dan `P^(2)` yang identik kecuali pada 2 titik koordinat (dengan `U_t` di-*ramp* halus `0 → U_pat` pada `t = 0..15` dan identik di kedua titik tersebut agar tidak terjadi lonjakan awal di `t = 0`), lalu matikan input (`P_t = 0`) setelah `t = 15` hingga `t = 45`.
   * **Kriteria Lulus:** Gunakan **normalisasi skala tetap** terhadap energi puncak fase stimulasi:
     $$d(t) = \frac{\|S_t^{(1)} - S_t^{(2)}\|_2}{\max_{\tau \le 15} \|S_\tau^{(1)}\|_2 + \varepsilon}$$
     1. *Separation Property:* `d(t)` meningkat secara bersih selama fase stimulasi (`t ≤ 15`), dengan `d(15) > d(1)`.
@@ -129,21 +129,21 @@ Menggantikan zona statis dan *hard threshold* `0.04` dengan mekanisme pertumbuha
     * Setiap slot `k` memiliki mask prior spasial `M_k ∈ ℝ^{16×16}` yang di-*broadcast* ke `C` kanal:
       $$\pi_k = \text{softmax}\left(\frac{\text{flatten}(A_t \odot M_k)}{\tau_{\text{loc}}}\right) \in \mathbb{R}^{B \times D_{\text{flat}}}$$
       dengan suhu `τ_loc` di-*anneal* dari `1.0 → 0.2`.
-    * **Kompensasi Skala Atensi:** Karena elemen `π_k` berjumlah `1` (rata-rata `1 / D_flat`), perkalian elemen langsung `π_k ⊙ flatten(S_t)` akan mengecilkan amplitudo sebesar `256×`–`1024×` sehingga `tanh` menjadi mati/linear. Terapkan penskalaan berbasis ukuran grid:
-      $$z_k = \sqrt{D_{\text{flat}}} \cdot (\pi_k \odot \text{flatten}(S_t)) \in \mathbb{R}^{B \times D_{\text{flat}}}$$
-      *(agar variansi input sub-sel tetap terjaga di orde $\mathcal{O}(1)$ saat `C` berubah dari `1` ke `4`).*
+    * **Normalisasi Puncak Atensi (*Peak-Normalized Scaling*):** Karena elemen `π_k` berjumlah `1` (rata-rata `1 / D_flat`), perkalian langsung `π_k ⊙ flatten(S_t)` akan menyusutkan amplitudo sebesar `256×`–`1024×` sehingga `tanh` menjadi mati/linear. Gunakan normalisasi terhadap puncak atensi tiap slot:
+      $$z_k = \frac{\pi_k}{\max(\pi_k) + \varepsilon} \odot \text{flatten}(S_t) \in \mathbb{R}^{B \times D_{\text{flat}}}$$
+      *(sehingga $z_k$ selalu terjaga di rentang $[0, S_t]$ baik saat atensi menyebar maupun tajam untuk `C = 1` maupun `C = 4`).*
   * **Gerbang Aktivasi Halus (*Differentiable Threshold*):**
     $$g_k = \sigma\left(\beta_{\text{gate}} \cdot \left((\pi_k \cdot \text{flatten}(A_t)) - \theta_{\text{thresh},k}\right)\right) \in \mathbb{R}^{B \times 1}$$
-    Inisialisasikan `θ_thresh,k` di rentang `0.5 – 1.5` (sekitar persentil ke-70 dari `A_t` awal pada fase kalibrasi). Parameter ketajaman `β_gate` di-*anneal* dari `5.0 → 40.0`.
+    Inisialisasikan `θ_thresh,k` secara adaptif lewat `calibrate_thresholds` (rentang kuantil `weighted_A` aktual via `calibrate_from_batch` di awal Fase 4) agar seluruh `K` slot berada di zona transisi aktif sigmoid. Parameter ketajaman `β_gate` di-*anneal* dari `5.0 → 40.0`.
 * **Sinaps Hebbian Dinamis, Proyeksi Efektif & Soft-Pruning:**
   * Parameter terdefinisi per slot `k`:
     * $W_{\text{sub},k} \in \mathbb{R}^{D_{\text{flat}} \times D_{\text{sub}}}$, $b_k \in \mathbb{R}^{D_{\text{sub}}}$
     * $W_{\text{base},k} \in \mathbb{R}^{D_{\text{sub}} \times D_{\text{flat}}}$, $b_{\text{eff},k} \in \mathbb{R}^{D_{\text{sub}}}$
   * Hitung representasi awal sub-sel $u_k = \tanh(z_k W_{\text{sub},k} + b_k) \in \mathbb{R}^{B \times D_{\text{sub}}}$.
-  * **Pembaruan Hebbian Per-Sampel (*Fast Weights*):** Akumulasi atau modulasi korelasi Hebbian per sampel dalam batch via `einsum`:
+  * **Pembaruan Hebbian Per-Sampel (*Fast Weights*):** Akumulasi korelasi Hebbian per sampel dalam batch via `einsum`:
     $$H_{t,k} = \gamma_h \cdot H_{t-1,k} + \eta \cdot \text{einsum}(\text{'bs,bd->bsd'}, u_k, \text{flatten}(A_t)) \in \mathbb{R}^{B \times D_{\text{sub}} \times D_{\text{flat}}}$$
     $$W_{\text{dyn},k} = W_{\text{base},k}[None, :, :] + H_{t,k}$$
-    *(Dengan $\gamma_h \in [0, 0.9]$: $\gamma_h = 0$ untuk plastisitas sesaat; $\gamma_h > 0$ untuk memori sinaptik selama episode. $H_{0,k} = 0$ di-reset setiap awal episode/sekuens).*
+    *(Default `hebbian_gamma = 0.96` agar jejak memori sinaptik bertahan melintasi fase delay 25 langkah dan `hebbian_eta = 0.50` agar modulasi `H_{t,k}` setara dengan skala `W_base,k`. $H_{0,k} = 0$ di-reset setiap awal episode/sekuens).*
   * **Soft-Pruning Kontinu:** Dengan *warm-up* pada `λ_prune` (mulai `10⁻³` lalu naik bertahap ke target):
     $$W_{\text{eff},k} = \text{sign}(W_{\text{dyn},k}) \odot \text{ReLU}(|W_{\text{dyn},k}| - \lambda_{\text{prune}}) \in \mathbb{R}^{B \times D_{\text{sub}} \times D_{\text{flat}}}$$
   * **Proyeksi Efektif ke Output Sub-Sel (`h_k`):** Gunakan `einsum` untuk kontraksi batched agar selaras dengan dimensi `[B, D_sub, D_flat]`:
@@ -156,11 +156,13 @@ Menggantikan zona statis dan *hard threshold* `0.04` dengan mekanisme pertumbuha
 
 Menghubungkan sistem dinamis ke tugas pengenalan pola sekuensial (*Delayed Match-to-Sample* / *Sequential MNIST*) pada Colab T4 dengan dukungan *fallback* aman.
 
-* **Sparse Sensory Encoder (Anti-Uniform Excitation):**
+* **Sparse Sensory Encoder (Anti-Uniform Excitation + Silence Gate):**
   * Memetakan token/fitur input `x_t` ke saklar kontinu $P_t \in [0, 1]^{B \times C \times 16 \times 16}$ dan sinyal target bipolar $U_t \in [-1, 1]^{B \times C \times 16 \times 16}$.
+  * **Gerbang Senyap (`sensory_drive`):** Mengalikan probabilitas `p_prob` dengan $\tanh(2 \cdot \text{mean}(|x_t|))$ agar saat `x_t = 0` (fase delay/hening), bias encoder tidak memompa *noise* ke grid gelombang maupun menimpa jejak sinaps Hebbian.
   * **Kombinasi Hard Top-K (STE) + Penalti L1:** Terapkan gerbang *Top-K* berbasis *Straight-Through Estimator* (`k_active = floor(0.15 × 256) = 38` sel per kanal) dipadukan dengan penalti L1 ($\mathcal{L}_{\text{sparse}} = \lambda_s \cdot \|P_t\|_1$), sehingga kepadatan sel aktif `≤ 15%` terjamin keras sejak iterasi pertama sambil tetap menjaga aliran gradien ke encoder.
-* **Readout Gate:**
-  * Menggabungkan vektor fitur dari grid utama (melalui *Adaptive Average & Max Pooling* `4×4`) dan vektor status seluruh slot sub-sel aktif `[h_1, ..., h_K]`, lalu memproyeksikannya ke logit output melalui proyeksi linear akhir.
+* **Readout Gate & Dataset (*Shared Prototypes*):**
+  * Menggabungkan vektor fitur dari grid utama (melalui *Adaptive Average & Max Pooling* `4×4`) dan vektor status seluruh slot sub-sel aktif `[h_1, ..., h_K]`, lalu memproyeksikannya lewat `LayerNorm → Dropout(0.25) → Linear` ke logit output.
+  * Dataset sintetis *Delayed Match-to-Sample* (`make_delayed_match_dataset`) menggunakan `proto_seed` bersama antara *train* dan *val* (`colab_t4`: `train_samples = 1024`, `val_samples = 256`, `epochs = 20`, `weight_decay = 1e-3`).
 * **Manajemen Memori & Stabilitas Gradien:**
   * Gunakan `torch.utils.checkpoint.checkpoint(..., use_reentrant=False)` setiap blok `10` langkah waktu bila `T > 40` atau `C ≥ 4` (dan setiap `5` langkah pada profil `local_gpu_light`). Seluruh pembaruan tensor di dalam blok wajib *out-of-place*.
   * Terapkan *gradient clipping* (`clip_grad_norm_(model.parameters(), max_norm=1.0)`) dan *Truncated BPTT* (`window = 25` langkah) bila eksperimen diperpanjang hingga `T > 100`.
@@ -184,9 +186,10 @@ Dirancang agar bug ditangkap di **CPU lokal** sebelum dikirim ke Colab T4, serta
 * `--wandb` *(opsional)*: Mengirim metrik scalar secara live jika ingin memantau kurva training T4 langsung dari browser laptop.
 
 ### 8.2 Persistent Experiment Tracker (`syla/tracker.py`)
-* Menyimpan `config.json` (lengkap dengan *git commit hash*, waktu mulai, info GPU/CPU) di folder tiap run.
-* Saat run selesai atau gagal, otomatis menambahkan 1 baris ke `<out_dir>/index.csv`:
-  `timestamp | exp_name | git_commit | profile | device | seed | gate1_pass | gate2_pass | gate3_effrank | gate3_val_acc | final_loss | vram_peak_mb | status | run_dir`
+* Menyimpan `config.json` (lengkap dengan *git commit hash*, waktu mulai, info GPU/CPU), `metrics.json` (hasil Gate 1/2/3, Phase 3, dan riwayat per-epoch Phase 4), serta `run.log` di folder tiap run.
+* Saat run selesai atau gagal, otomatis menambahkan 1 baris ke `<out_dir>/index.csv` (dengan auto-upgrade header bila skema kolom berubah):
+  `timestamp | exp_name | git_commit | profile | device | channels | epochs | seed | gate1_pass | gate1_max_abs_off | gate2_pass | gate2_d_end | gate3_effrank | gate3_val_acc | phase3_pass | phase3_active_slots | dead_grads | final_loss | val_acc | vram_peak_mb | duration_sec | status | run_dir`
+* Tersedia CLI `python -m syla.tracker --rebuild <out_dir>` untuk menyusun ulang `index.csv` secara otomatis dari folder run yang dipindahkan/diunduh ke lokal.
 
 ### 8.3 Runtime Invariant Guards & Fail-Fast Crash Dump (`syla/debug_utils.py`)
 Pada setiap langkah waktu `t` saat `--debug` aktif, `DebugMonitor` memeriksa:
@@ -204,8 +207,9 @@ Pada setiap langkah waktu `t` saat `--debug` aktif, `DebugMonitor` memeriksa:
 ### 8.5 Unit & Sanity Tests (`tests/` — Jalankan di Laptop via `unittest`)
 Dijalankan sebelum `git push` ke Colab menggunakan `python -m unittest discover -s tests`:
 * `tests/test_liquid_core.py`: Uji konservasi refleksi batas (`γ = 1.0, I_t = 0`), uji stabilitas CFL, dan uji *Kill-Switch* (`max(|S_60|) < 10⁻⁴`).
-* `tests/test_plasticity.py`: Uji bentuk tensor untuk `C = 1` & `C = 4`, kompensasi skala $z_k$, *soft-pruning* `W_eff,k`, dan aliran gradien seluruh parameter (`θ_c`, `θ_γ`, `θ_thresh,k`, `W_base,k`, `W_sub,k`).
-* `tests/test_encoder.py`: Uji *Top-K STE* (`sparsity ≤ 15%`) dan kelangsungan gradien ke encoder.
+* `tests/test_plasticity.py`: Uji bentuk tensor untuk `C = 1` & `C = 4`, normalisasi puncak atensi $z_k$, *soft-pruning* `W_eff,k`, dan aliran gradien seluruh parameter (`θ_c`, `θ_γ`, `θ_thresh,k`, `W_base,k`, `W_sub,k`).
+* `tests/test_encoder.py`: Uji *Top-K STE* (`sparsity ≤ 15%`), *crash dump* `DebugMonitor`, dan kelangsungan gradien ke encoder.
+* `tests/test_tracker.py`: Uji `run.log`, `metrics.json`, upgrade skema `index.csv`, serta `rebuild_index_csv`.
 
 ---
 
@@ -225,7 +229,7 @@ Dijalankan sebelum `git push` ke Colab menggunakan `python -m unittest discover 
 
 Sistem visualisasi dipisahkan total dari *compute graph* PyTorch agar unroll dan `loss.backward()` di GPU T4 tidak terkena *CUDA sync bottleneck*. Seluruh keluaran ditulis ke file portabel di `<run_dir>/` sehingga bisa dibuka baik di Colab maupun di laptop setelah sinkronisasi Drive.
 
-* **Decoupled Pipeline (GPU Buffer → Single Transfer):** Selama loop `t = 0..T`, rekam snapshot menggunakan `.detach()` ke *pre-allocated GPU buffer* `[T, ...]` tanpa memanggil `.cpu().numpy()` di dalam loop. Transfer `.cpu().numpy()` hanya **satu kali** setelah episode selesai, lalu simpan ke `telemetry.npz` + `metadata.json`.
+* **Decoupled Pipeline (GPU Buffer → Single Transfer):** Selama loop `t = 0..T`, rekam snapshot menggunakan `.detach()` ke *pre-allocated GPU buffer* `[T, ...]` tanpa memanggil `.cpu().numpy()` di dalam loop. Transfer `.cpu().numpy()` hanya **satu kali** setelah episode selesai, lalu simpan ke `telemetry.npz` + `telemetry_meta.json`.
 * **Dual-Mode Rendering Portabel:**
   * **Interactive HTML5 Canvas Player (`viz/replay_player.py`):** Menghasilkan file mandiri `replay.html` (buffer biner `.tobytes()` di-encode ke **Base64** dan didekode di JavaScript dengan `Float32Array`/`Uint16Array`). Mendukung *timeline scrubber*, kontrol 60 FPS, *hover-to-inspect* koordinat `(r, c)`, dan *toggle* layer sinaps. Dapat langsung dibuka di browser laptop maupun di-embed opsional di Colab.
   * **Static Diagnostic Charts (`Matplotlib/PNG`):** Menghasilkan `gates_report.png` dan `plasticity_report.png` beresolusi tinggi di `<run_dir>/`.
